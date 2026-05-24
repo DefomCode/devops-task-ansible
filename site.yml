@@ -1,0 +1,145 @@
+---
+- name: Technical Task | Base Server Security and Observability Configuration
+  hosts: servers
+  become: yes
+  vars:
+    APP_TOKEN: "{{ vault_APP_TOKEN }}"
+    monitoring_allowed_source_ip: "127.0.0.1"
+
+  tasks:
+    # --- ЧАСТЬ А: Базовая конфигурация сервера ---
+
+    - name: Part A | Install basic packages
+      apt:
+        name: [fail2ban, auditd, curl, jq, ufw]
+        state: present
+        update_cache: yes
+
+    - name: Part A | Create user ops in group sudo
+      user:
+        name: ops
+        shell: /bin/bash
+        groups: sudo
+        append: yes
+        state: present
+
+    - name: Part A | Configure passwordless sudo for user ops
+      copy:
+        content: "ops ALL=(ALL) NOPASSWD:ALL"
+        dest: /etc/sudoers.d/90-ops-user
+        mode: '0440'
+        validate: '/usr/sbin/visudo -cf %s'
+
+    - name: Part A | Setup SSH access by key for user ops
+      ansible.posix.authorized_key:
+        user: ops
+        state: present
+        key: "https://github.com/DefomCode.keys"
+
+    - name: Part A | Configure Hardening SSH Daemon
+      lineinfile:
+        path: /etc/ssh/sshd_config
+        regexp: "{{ item.regexp }}"
+        line: "{{ item.line }}"
+        state: present
+        validate: '/usr/sbin/sshd -t -f %s'
+      loop:
+        - { regexp: '^PasswordAuthentication', line: 'PasswordAuthentication no' }
+        - { regexp: '^PermitRootLogin', line: 'PermitRootLogin no' }
+        - { regexp: '^AllowUsers', line: 'AllowUsers ops' }
+      notify: Restart sshd
+
+    - name: Part A | Firewall - Configure default policies
+      community.general.ufw:
+        direction: "{{ item.direction }}"
+        policy: "{{ item.policy }}"
+      loop:
+        - { direction: 'incoming', policy: 'deny' }
+        - { direction: 'outgoing', policy: 'allow' }
+
+    - name: Part A | Firewall - Allow only 22/tcp (SSH)
+      community.general.ufw:
+        rule: allow
+        port: '22'
+        proto: tcp
+
+    - name: Part A | Firewall - Enable UFW
+      community.general.ufw:
+        state: enabled
+
+    # --- ЧАСТЬ B: Observability (node_exporter) ---
+
+    - name: Part B | Download node_exporter binary
+      get_url:
+        url: "https://github.com/prometheus/node_exporter/releases/download/v1.8.1/node_exporter-1.8.1.linux-amd64.tar.gz"
+        dest: /tmp/node_exporter.tar.gz
+        mode: '0644'
+
+    - name: Part B | Unpack node_exporter
+      unarchive:
+        src: /tmp/node_exporter.tar.gz
+        dest: /tmp
+        remote_src: yes
+        creates: /tmp/node_exporter-1.8.1.linux-amd64/node_exporter
+
+    - name: Part B | Move node_exporter binary to /usr/local/bin
+      copy:
+        src: /tmp/node_exporter-1.8.1.linux-amd64/node_exporter
+        dest: /usr/local/bin/node_exporter
+        mode: '0755'
+        remote_src: yes
+
+    - name: Part B | Create systemd unit for node_exporter FROM TEMPLATE
+      template:
+        src: templates/node_exporter.service.j2
+        dest: /etc/systemd/system/node_exporter.service
+        mode: '0644'
+      notify: Restart node_exporter
+
+    - name: Part B | Ensure node_exporter is started and enabled
+      systemd:
+        name: node_exporter
+        state: started
+        enabled: yes
+        daemon_reload: yes
+
+    - name: Part B | Firewall - Restrict port 9100/tcp to source IP
+      community.general.ufw:
+        rule: allow
+        port: '9100'
+        proto: tcp
+        from_ip: "{{ monitoring_allowed_source_ip }}"
+
+    # --- ЧАСТЬ C: Secrets Configuration ---
+
+    - name: Part C | Create example-app directory
+      file:
+        path: /etc/example-app
+        state: directory
+        owner: root
+        mode: '0755'
+
+    - name: Part C | Deploy config.env with Vault secret FROM TEMPLATE
+      template:
+        src: templates/config.env.j2
+        dest: /etc/example-app/config.env
+        owner: root
+        group: root
+        mode: '0600'
+
+    - name: Health Check | Verify node_exporter local metrics
+      uri:
+        url: http://localhost:9100/metrics
+        return_content: no
+      register: metrics_check
+      failed_when: metrics_check.status != 200
+
+  handlers:
+    - name: Restart sshd
+      service:
+        name: ssh
+        state: restarted
+    - name: Restart node_exporter
+      service:
+        name: node_exporter
+        state: restarted
